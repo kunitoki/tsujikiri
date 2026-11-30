@@ -92,6 +92,9 @@ class IREnumValue:
     value: int
     attributes: List[str] = field(default_factory=list)
     doc: Optional[str] = None  # documentation extracted from a C++ comment
+    # True when the enumerator pins its own integer (``A = 4``); False when it is
+    # auto-numbered or derived from another enumerator (``Last = Count - 1``).
+    is_explicit: bool = False
 
 
 @dataclass

@@ -388,6 +388,18 @@ When an enum value is renamed (e.g. `kRed` → `Red`), the property name uses th
 //            ^^^^^ binding name          original C++ enumerator ^^^^^
 ```
 
+An anonymous enum (`enum { kMaxItems = 16 };`) has no name to make a namespace
+from. Its enumerators are bound as read-only values of the enclosing scope
+instead — the module namespace, or the class as static properties:
+
+```cpp
+// namespace mylib { enum { kMaxItems = 16 }; }            ->  mylib.kMaxItems
+.addProperty("kMaxItems", +[] { return static_cast<std::underlying_type_t<decltype(mylib::kMaxItems)>>(mylib::kMaxItems); })
+
+// struct Widget { enum { kLimit = 4 }; };                 ->  mylib.Widget.kLimit
+.addStaticProperty("kLimit", +[] { return static_cast<std::underlying_type_t<decltype(mylib::Widget::kLimit)>>(mylib::Widget::kLimit); })
+```
+
 ### Operator Metamethods
 
 C++ operator overloads are automatically mapped to Lua metamethods using the built-in `operator_mappings` table. The following operators are supported:
@@ -487,8 +499,9 @@ The luabridge3 template uses named blocks for every major section. Override any 
 | `prologue` | Includes, extern "C", headers, api_version constant, function open |
 | `api_version` | The `constexpr` and `get_*_api_version()` definition |
 | `api_version_registration` | The `.addFunction("get_api_version", ...)` call |
-| `enum` | Per-enum `.beginNamespace() ... .endNamespace()` block |
+| `enum` | Per-enum `.beginNamespace() ... .endNamespace()` block, or the values of an anonymous enum |
 | `enum_value` | Single `.addProperty(...)` for one enum value |
+| `anon_enum_value` | Single `.addProperty(...)` for one value of an anonymous enum |
 | `function_group` | Non-overloaded or overloaded free function `.addFunction(...)` |
 | `function_overloaded` | Single overloaded free function entry |
 | `class` | Full class block from `.beginClass()` to `.endClass()` |
@@ -508,6 +521,7 @@ The luabridge3 template uses named blocks for every major section. Override any 
 | `class_enums` | Nested enum namespace blocks |
 | `class_enum` | Single enum namespace block |
 | `class_enum_value` | Single enum value `.addProperty()` |
+| `class_anon_enum_value` | Single `.addStaticProperty()` for one value of an anonymous class enum |
 | `epilogue` | `.endNamespace();` and closing brace |
 
 ### Complete Example Output (from `combined.hpp`)

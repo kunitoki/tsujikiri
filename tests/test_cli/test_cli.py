@@ -954,6 +954,143 @@ class TestManifestCompatibility:
         assert "Breaking" not in stderr
 
 
+class TestEnumEntryCompatibility:
+    """Adding an entry to an enum must not be reported as a breaking change.
+
+    The header declares an enum through ``MACRO_ENUM`` (see ``macro_enum.hpp``),
+    spread over several lines, followed by declarations whose identity libclang
+    derives from their source location.
+    """
+
+    BELOW = (
+        "enum { kMaxItems = 16 };",
+        "struct Widget",
+        "{",
+        "    struct { float x, y; } pos;",
+        "    enum { kLimit = 4 };",
+        "    int size;",
+        "};",
+    )
+
+    def _write_header(self, tmp_path: Path, entries: list[str], below: tuple[str, ...] = BELOW) -> Path:
+        hpp = tmp_path / "api.hpp"
+        listed = ",\n    ".join(entries)
+        lines = [
+            f'#include "{(HERE / "macro_enum.hpp").as_posix()}"',
+            "namespace api {",
+            f"MACRO_ENUM(\n    Feature,\n    int,\n    {listed});",
+            *below,
+            "}",
+        ]
+        hpp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return hpp
+
+    def _input_yml(self, tmp_path: Path, hpp: Path) -> Path:
+        data = {"source": {"path": str(hpp), "parse_args": ["-std=c++17"]}, "filters": {"namespaces": ["api"]}}
+        p = tmp_path / "api.input.yml"
+        p.write_text(yaml.dump(data), encoding="utf-8")
+        return p
+
+    def _generate(self, input_yml: Path, manifest: Path, *extra: str) -> tuple[int, str]:
+        stderr = StringIO()
+        code = 0
+        argv = ["tsujikiri", "--input", str(input_yml), "--target", "luabridge3", "-", "--manifest-file", str(manifest)]
+        with patch("sys.argv", [*argv, *extra]), patch("sys.stdout", StringIO()), patch("sys.stderr", stderr):
+            try:
+                main()
+            except SystemExit as e:
+                code = int(e.code or 0)
+        return code, stderr.getvalue()
+
+    def _baseline(self, tmp_path: Path, entries: list[str], below: tuple[str, ...] = BELOW) -> tuple[Path, Path]:
+        input_yml = self._input_yml(tmp_path, self._write_header(tmp_path, entries, below))
+        manifest = tmp_path / "api.json"
+        code, stderr = self._generate(input_yml, manifest)
+        assert code == 0, stderr
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["version"] = "1.0.0"
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        return input_yml, manifest
+
+    def test_macro_declarations_are_parsed(self, tmp_path: Path) -> None:
+        _, manifest = self._baseline(tmp_path, ["Alpha", "Beta", "Gamma"])
+        api = json.loads(manifest.read_text(encoding="utf-8"))["api"]
+
+        feature = next(e for e in api["enums"] if e["name"] == "Feature")
+        assert {v["name"]: v["value"] for v in feature["values"]} == {"Alpha": 0, "Beta": 1, "Gamma": 2}
+        traits = next(c for c in api["classes"] if c["name"] == "Feature_traits")
+        assert {f["name"] for f in traits["fields"]} == {"values", "names"}
+        assert [e["name"] for e in traits["enums"]] == ["internal_enum"]
+        assert {f["name"] for f in api["functions"]} == {"_macro_enum_size", "_macro_enum_names"}
+
+    def test_entry_appended_on_a_new_line_is_additive(self, tmp_path: Path) -> None:
+        input_yml, manifest = self._baseline(tmp_path, ["Alpha", "Beta", "Gamma"])
+        self._write_header(tmp_path, ["Alpha", "Beta", "Gamma", "Delta"])
+
+        code, stderr = self._generate(input_yml, manifest, "--check-compat")
+
+        assert "Breaking" not in stderr, stderr
+        assert code == 0
+        assert "+ Enum value 'Feature.Delta' was added" in stderr
+        assert "+ Enum value 'Feature_traits.internal_enum.Delta' was added" in stderr
+        assert stderr.count("  + ") == 2
+        assert "Suggested version bump: 1.0.0 -> 1.1.0" in stderr
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "1.1.0"
+
+    def test_line_added_above_location_named_declarations_reports_nothing(self, tmp_path: Path) -> None:
+        input_yml, manifest = self._baseline(tmp_path, ["Alpha", "Beta"])
+        self._write_header(tmp_path, ["Alpha", "Beta"], ("// a comment line", *self.BELOW))
+
+        code, stderr = self._generate(input_yml, manifest, "--check-compat")
+
+        assert code == 0
+        assert "API changes" not in stderr, stderr
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "1.0.0"
+
+    def test_entry_inserted_mid_list_is_additive(self, tmp_path: Path) -> None:
+        input_yml, manifest = self._baseline(tmp_path, ["Alpha", "Beta", "Gamma"])
+        self._write_header(tmp_path, ["Alpha", "Inserted", "Beta", "Gamma"])
+
+        code, stderr = self._generate(input_yml, manifest, "--check-compat")
+
+        assert "Breaking" not in stderr, stderr
+        assert code == 0
+        assert "+ Enum value 'Feature.Inserted' was added" in stderr
+        assert "+ Enum value 'Feature.Gamma' was renumbered: 2 -> 3 (auto-numbered)" in stderr
+        assert "+ Enum value 'Feature_traits.internal_enum.Beta' was renumbered: 1 -> 2 (auto-numbered)" in stderr
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "1.1.0"
+
+    def test_explicit_value_changed_is_breaking(self, tmp_path: Path) -> None:
+        old = ("enum class Id { First = 10, Second, Last = Second };",)
+        new = ("enum class Id { First = 11, Second, Last = Second };",)
+        input_yml, manifest = self._baseline(tmp_path, ["Alpha"], old)
+        self._write_header(tmp_path, ["Alpha"], new)
+
+        code, stderr = self._generate(input_yml, manifest, "--check-compat")
+
+        assert code == 1
+        assert "! Enum value 'Id.First' integer changed: 10 -> 11" in stderr
+        assert stderr.count("  ! ") == 1
+        assert "+ Enum value 'Id.Second' was renumbered: 11 -> 12 (auto-numbered)" in stderr
+        assert "+ Enum value 'Id.Last' was renumbered: 11 -> 12 (auto-numbered)" in stderr
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == "1.0.0"
+
+    def test_anonymous_enum_value_changes_are_reported_by_name(self, tmp_path: Path) -> None:
+        old = ("enum { kMaxItems = 16, kOld = 1 };", "struct Widget { enum { kLimit = 4 }; };")
+        new = ("", "enum { kMaxItems = 16, kNew = 2 };", "struct Widget { enum { kLimit = 5 }; };")
+        input_yml, manifest = self._baseline(tmp_path, ["Alpha"], old)
+        self._write_header(tmp_path, ["Alpha"], new)
+
+        code, stderr = self._generate(input_yml, manifest, "--check-compat")
+
+        assert code == 1
+        assert "! Anonymous enum value 'kOld' was removed" in stderr
+        assert "! Anonymous enum value 'Widget.kLimit' integer changed: 4 -> 5" in stderr
+        assert stderr.count("  ! ") == 2
+        assert "+ Anonymous enum value 'kNew' was added" in stderr
+        assert "__anon_enum" not in stderr
+
+
 # ---------------------------------------------------------------------------
 # pretty / pretty_options
 # ---------------------------------------------------------------------------

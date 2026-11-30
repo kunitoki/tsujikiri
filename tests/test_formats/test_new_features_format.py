@@ -202,6 +202,59 @@ class TestAnonymousEnumTemplate:
         assert "MAX_SIZE: int" in out
         assert "class __anon" not in out
 
+    def test_anonymous_enum_luabridge3_binds_values_in_module_namespace(self, luabridge3_cfg) -> None:
+        enum = TIREnum(
+            name="__anon_enum_17",
+            qualified_name="ns::__anon_enum_17",
+            is_anonymous=True,
+            values=[TIREnumValue("MAX_SIZE", 100), TIREnumValue("MIN_SIZE", 1, rename="min_size")],
+        )
+        out = _gen(TIRModule(name="m", enums=[enum]), luabridge3_cfg)
+        assert "__anon_enum" not in out
+        assert out.count(".beginNamespace(") == 1
+        assert (
+            '      .addProperty("MAX_SIZE", +[] { return '
+            "static_cast<std::underlying_type_t<decltype(ns::MAX_SIZE)>>(ns::MAX_SIZE); })\n"
+        ) in out
+        assert '.addProperty("min_size", +[] { return static_cast<' in out
+        assert "(ns::MIN_SIZE); })" in out
+
+    def test_anonymous_enum_luabridge3_at_global_scope(self, luabridge3_cfg) -> None:
+        enum = TIREnum(
+            name="__anon_enum_3",
+            qualified_name="__anon_enum_3",
+            is_anonymous=True,
+            values=[TIREnumValue("LIMIT", 7)],
+        )
+        out = _gen(TIRModule(name="m", enums=[enum]), luabridge3_cfg)
+        assert (
+            '.addProperty("LIMIT", +[] { return static_cast<std::underlying_type_t<decltype(LIMIT)>>(LIMIT); })' in out
+        )
+
+    def test_anonymous_class_enum_luabridge3_binds_static_properties(self, luabridge3_cfg) -> None:
+        anonymous = TIREnum(
+            name="__anon_enum_9",
+            qualified_name="ns::Widget::__anon_enum_9",
+            is_anonymous=True,
+            values=[TIREnumValue("kLimit", 4)],
+        )
+        named = TIREnum(name="Mode", qualified_name="ns::Widget::Mode", values=[TIREnumValue("Fast", 0)])
+        cls = TIRClass(
+            name="Widget",
+            qualified_name="ns::Widget",
+            namespace="ns",
+            variable_name="classWidget",
+            enums=[anonymous, named],
+        )
+        out = _gen(TIRModule(name="m", classes=[cls]), luabridge3_cfg)
+        assert "__anon_enum" not in out
+        assert (
+            '        .addStaticProperty("kLimit", +[] { return '
+            "static_cast<std::underlying_type_t<decltype(ns::Widget::kLimit)>>(ns::Widget::kLimit); })\n"
+        ) in out
+        assert '        .beginNamespace("Mode")\n' in out
+        assert "(ns::Widget::Mode::Fast); })" in out
+
 
 # ---------------------------------------------------------------------------
 # Gap 3: Conversion operators

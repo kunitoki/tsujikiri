@@ -12,7 +12,8 @@ The manifest is computed from the **filtered and transformed IR**, after `emit=F
 
 - **Classes**: their binding name, all emitted constructor signatures, all emitted methods (name, parameters, minimum arity, return type, is_static), all emitted fields (name, type, is_const/read_only), injected properties, and nested enums
 - **Free functions**: name, parameter types, minimum arity, return type
-- **Top-level enums**: name and all value names with their integer values
+- **Top-level enums**: name and all value names with their integer values, and whether each value is explicitly assigned (see `explicit` below)
+- **Anonymous enums**: the enumerators of every anonymous enum in a scope, pooled and identified by their own names (see below)
 - **Transform metadata**: code injections, wrapper code, ownership/keep-alive/thread hints, exception policy, type hints, injected properties, API gates, and other transform-controlled binding metadata
 
 The manifest does **not** capture:
@@ -20,6 +21,7 @@ The manifest does **not** capture:
 - Template-level type remapping (from `type_mappings` in `.output.yml`)
 - Comments or generation settings
 - The *expressions* of parameter defaults — only how many arguments may be omitted (see `min_arity` below)
+- Source locations — nothing in the manifest depends on the line a declaration sits on or on the path of the checkout (see "Declarations without a name" below)
 
 ### `min_arity` — defaulted arguments
 
@@ -82,6 +84,61 @@ assumed to need every parameter. Parameters that are prepended, retyped, or
 appended without a default still break callers, and so does a changed return
 type.
 
+### `explicit` — auto-numbered and explicitly assigned enum values
+
+Every enum value records `explicit`: whether the enumerator pins its own
+integer.
+
+| Enumerator | `explicit` |
+|------------|-----------|
+| `Red = 4`, `Flag = 1 << 3`, `Id = kBase + 1` | `true` — the integer was chosen in the source |
+| `Green` (no initializer) | `false` — auto-numbered from its position |
+| `Last = Count - 1`, `Default = Green`, `All = A \| B` | `false` — derived from another enumerator, so it only moves when that one does |
+
+Scripts refer to an enumerator by name, so the integer behind an auto-numbered
+enumerator is not something they depend on. It changes whenever an entry is
+inserted before it:
+
+```cpp
+enum class Color { Red, Green, Count };        // Green = 1, Count = 2
+enum class Color { Red, Blue, Green, Count };  // Green = 2, Count = 3
+```
+
+This is reported as **additive** (`Enum value 'Color.Green' was renumbered: 1 -> 2
+(auto-numbered)`). An explicitly assigned value is different: the integer was
+chosen on purpose and may be stored in files or sent over the wire, so changing
+it stays **breaking** (`Enum value 'Id.First' integer changed: 10 -> 11`). To
+keep the strict behaviour for a value, assign it explicitly.
+
+The classification follows what the **old** manifest recorded: pinning a
+previously auto-numbered value to a different integer is additive, while
+removing the `= N` from a value that then moves is breaking.
+
+Manifests written before `explicit` existed simply omit it. The comparison then
+uses the flag of the new value, so upgrading tsujikiri reports nothing by
+itself.
+
+### Declarations without a name
+
+Some declarations have no name of their own, and libclang identifies them by
+where they are declared. That location is not part of the binding surface: it
+changes whenever a line is added above the declaration, and it embeds the path
+of the checkout. The manifest therefore never records it.
+
+- **Anonymous enums** (`enum { kMaxItems = 16 };`). Their enumerators are bound
+  as plain values of the enclosing scope, so the manifest pools the enumerators
+  of every anonymous enum in a scope (the module, or a class) into a single
+  entry marked `"anonymous": true` and identifies them by enumerator name.
+  Changes are reported as `Anonymous enum value 'kMaxItems' ...` or
+  `Anonymous enum value 'Widget.kLimit' ...`. Moving an enumerator from one
+  anonymous enum to another in the same scope is not a change.
+- **Unnamed types** (`struct { float x, y; } pos;`, lambdas). A spelling such
+  as `struct (unnamed at /src/api.hpp:12:5)` is recorded as `struct (unnamed)`.
+
+Older manifests name each anonymous enum after its source line
+(`__anon_enum_17`) and keep the located type spellings. Both are recognised and
+normalised when comparing, so upgrading tsujikiri reports nothing by itself.
+
 ### Transform metadata
 
 Transform metadata is compared per entry:
@@ -90,7 +147,9 @@ Transform metadata is compared per entry:
   injections, …): any difference is breaking.
 - **Member transforms** (constructors, methods, nested enums):
   - a transform on a new member is additive;
-  - a changed or removed transform is breaking.
+  - a changed or removed transform is breaking;
+  - a transform on an anonymous enum is recorded once per enumerator, under the
+    enumerator's name.
 - **Signatures kept callable by another overload** (see above): the transform
   follows the signature. It is compared with the transform of the overload that
   now serves its full argument list. Parameter transforms on the appended
@@ -153,11 +212,18 @@ still suggest a major version bump.
     ],
     "enums": [
       {
+        "name": "",
+        "anonymous": true,
+        "values": [
+          { "name": "kMaxItems", "value": 16, "explicit": true }
+        ]
+      },
+      {
         "name": "Color",
         "values": [
-          { "name": "Blue", "value": 2 },
-          { "name": "Green", "value": 1 },
-          { "name": "Red", "value": 0 }
+          { "name": "Blue", "value": 2, "explicit": false },
+          { "name": "Green", "value": 1, "explicit": false },
+          { "name": "Red", "value": 0, "explicit": true }
         ]
       }
     ]
@@ -212,7 +278,8 @@ When the manifest changes, tsujikiri classifies each difference:
 | Property setter removed or replaced | `Vec3.length` setter: `setLength` → `None` |
 | Enum removed | `Color` was removed |
 | Enum value removed | `Color.Red` was removed |
-| Enum value integer changed | `Color.Red`: 0 → 1 |
+| Explicitly assigned enum value changed | `Id.First` integer changed: 10 → 11 |
+| Anonymous enum value removed, or its explicit integer changed | `kMaxItems` was removed |
 | Transform metadata changed or removed | injected code, wrapper code, or type hints changed |
 
 ### Additive Changes (existing scripts continue to work)
@@ -230,6 +297,8 @@ When the manifest changes, tsujikiri classifies each difference:
 | Setter added / read-only relaxed | `Vec3.x_` read-only: `True` → `False` |
 | Enum added | `BlendMode` was added |
 | Enum value added | `Color.Alpha` was added |
+| Auto-numbered enum value shifted by an inserted entry | `Color.Green` was renumbered: 1 → 2 (auto-numbered) |
+| Anonymous enum value added | `kMaxItems` was added |
 | Transform on a new member added | `Vec3.normalize()` method transform was added |
 
 ### Stderr Output

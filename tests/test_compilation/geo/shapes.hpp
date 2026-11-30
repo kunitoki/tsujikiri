@@ -76,11 +76,16 @@ public:
 /// Free binary operator+ — binds as a metamethod on its first operand's class.
 inline Vec2 operator+(const Vec2& a, const Vec2& b) { return Vec2(a.x + b.x, a.y + b.y); }
 
+/// Anonymous enum: its enumerators bind as values of the enclosing scope.
+enum { kMaxShapes = 16, kMinShapes = 1 };
+
 /// Anonymous union holding an array and a nested anonymous struct: `width` and
 /// `height` are injected into Extent's scope and bind as ordinary fields, while
 /// the array member `raw` is skipped.
 class Extent {
 public:
+    enum { kAxes = 2 };
+
     Extent() : width(0.0), height(0.0) {}
     Extent(double w, double h) : width(w), height(h) {}
 
