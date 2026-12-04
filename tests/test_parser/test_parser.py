@@ -781,8 +781,8 @@ class TestBundledLibcxx:
         with patch.object(clang, "__file__", str(link)):
             module = parse_translation_unit(src, ["ns"], "symlinked", verbose=True)
         args_line = next(line for line in capsys.readouterr().err.splitlines() if line.startswith("[parse]"))
-        assert f"-isystem{real_native / 'libcxx'}" in args_line
-        assert f"-isystem{real_native / 'resource' / 'include'}" in args_line
+        assert repr(f"-isystem{real_native / 'libcxx'}") in args_line
+        assert repr(f"-isystem{real_native / 'resource' / 'include'}") in args_line
         assert "runfiles" not in args_line.split("args=", 1)[1]
         assert module.functions[0].return_type == "std::int64_t"
 
