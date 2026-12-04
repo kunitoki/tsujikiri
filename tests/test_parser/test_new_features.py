@@ -61,6 +61,68 @@ class TestAnonymousEnum:
 
 
 # ---------------------------------------------------------------------------
+# Explicit, auto-numbered and derived enumerator values
+# ---------------------------------------------------------------------------
+
+
+class TestExplicitEnumerators:
+    def _explicit(self, enum) -> dict[str, bool]:
+        return {v.name: v.is_explicit for v in enum.values}
+
+    def test_values_are_unaffected(self, new_features_module) -> None:
+        ids = next(e for e in new_features_module.enums if e.name == "Ids")
+        assert {v.name: v.value for v in ids.values} == {
+            "Plain": 0,
+            "Pinned": 4,
+            "Next": 5,
+            "Shifted": 8,
+            "FromConstant": 101,
+            "FromMacro": 40,
+            "Alias": 4,
+            "BeforeNext": 4,
+            "Both": 12,
+            "Tagged": 7,
+            "TaggedPlain": 8,
+            "FromOther": 3,
+        }
+
+    def test_enumerator_without_initializer_is_not_explicit(self, new_features_module) -> None:
+        explicit = self._explicit(next(e for e in new_features_module.enums if e.name == "Ids"))
+        assert explicit["Plain"] is False
+        assert explicit["Next"] is False
+
+    def test_literal_and_constant_expression_are_explicit(self, new_features_module) -> None:
+        explicit = self._explicit(next(e for e in new_features_module.enums if e.name == "Ids"))
+        assert explicit["Pinned"] is True
+        assert explicit["Shifted"] is True
+
+    def test_constant_and_macro_initializers_are_explicit(self, new_features_module) -> None:
+        explicit = self._explicit(next(e for e in new_features_module.enums if e.name == "Ids"))
+        assert explicit["FromConstant"] is True
+        assert explicit["FromMacro"] is True
+
+    def test_initializer_naming_another_enumerator_is_not_explicit(self, new_features_module) -> None:
+        explicit = self._explicit(next(e for e in new_features_module.enums if e.name == "Ids"))
+        assert explicit["Alias"] is False
+        assert explicit["BeforeNext"] is False
+        assert explicit["Both"] is False
+        assert explicit["FromOther"] is False
+
+    def test_attribute_on_enumerator_is_not_an_initializer(self, new_features_module) -> None:
+        explicit = self._explicit(next(e for e in new_features_module.enums if e.name == "Ids"))
+        assert explicit["Tagged"] is True
+        assert explicit["TaggedPlain"] is False
+
+    def test_all_explicit_enum(self, new_features_module) -> None:
+        status = next(e for e in new_features_module.enums if e.name == "Status")
+        assert self._explicit(status) == {"Active": True, "Inactive": True, "Pending": True}
+
+    def test_class_nested_enum(self, new_features_module) -> None:
+        holder = next(c for c in new_features_module.classes if c.name == "Holder")
+        assert self._explicit(holder.enums[0]) == {"Fast": False, "Slow": True, "Default": False}
+
+
+# ---------------------------------------------------------------------------
 # Static member variables
 # ---------------------------------------------------------------------------
 

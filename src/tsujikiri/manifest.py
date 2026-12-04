@@ -41,12 +41,51 @@ class CompatibilityReport:
 # ---------------------------------------------------------------------------
 
 
+# libclang spells a type that has no name after where it is declared, e.g.
+# ``struct (unnamed at /abs/path/api.hpp:12:5)`` or ``(lambda at api.hpp:3:9)``.
+_TYPE_LOCATION_RE = re.compile(r"\(((?:unnamed|anonymous|lambda)(?: (?:struct|union|class|enum))?) at .*?:\d+:\d+\)")
+
+_TYPE_KEYS = ("type", "return_type", "params")
+
+
+def _stable_type(spelling: str) -> str:
+    """Return a type spelling without the source location of an unnamed type.
+
+    The location is not part of the binding surface: it changes whenever a line
+    is added above the declaration, and its path differs between checkouts.
+    """
+    return _TYPE_LOCATION_RE.sub(r"(\1)", spelling)
+
+
+def _strip_type_locations(node: Any, key: str = "") -> Any:
+    """Return a copy of a manifest subtree with every type spelling made stable.
+
+    Manifests written before ``_stable_type`` existed still hold located
+    spellings, so both sides of a comparison are passed through here first.
+    """
+    if isinstance(node, dict):
+        return {k: _strip_type_locations(v, k) for k, v in node.items()}
+    if isinstance(node, list):
+        # The oldest manifests store a constructor as a bare list of parameter types.
+        return [
+            _strip_type_locations(item, "params" if key == "constructors" and isinstance(item, list) else key)
+            for item in node
+        ]
+    if isinstance(node, str) and key in _TYPE_KEYS:
+        return _stable_type(node)
+    return node
+
+
 def _effective_param_type(param: Any) -> str:
-    return param.type_override or param.type_spelling
+    return _stable_type(param.type_override or param.type_spelling)
 
 
 def _effective_return_type(node: Any) -> str:
-    return node.return_type_override or node.return_type
+    return _stable_type(node.return_type_override or node.return_type)
+
+
+def _effective_field_type(field: Any) -> str:
+    return _stable_type(field.type_override or field.type_spelling)
 
 
 def _emitted_params(params: List[Any]) -> List[Any]:
@@ -111,7 +150,7 @@ def _canonical_class(ir_class: TIRClass) -> Dict[str, Any]:
         fields.append(
             {
                 "name": f.binding_name,
-                "type": f.type_override or f.type_spelling,
+                "type": _effective_field_type(f),
                 "is_const": f.is_const,
                 "read_only": f.read_only or f.is_const,
             }
@@ -123,10 +162,7 @@ def _canonical_class(ir_class: TIRClass) -> Dict[str, Any]:
         key=lambda p: p["name"],
     )
 
-    enums = sorted(
-        [_canonical_enum_entry(e) for e in ir_class.enums if e.emit],
-        key=lambda e: e["name"],
-    )
+    enums = _canonical_enums(ir_class.enums)
 
     bases = sorted(b.qualified_name for b in ir_class.bases if getattr(b, "emit", True))
 
@@ -155,17 +191,39 @@ def _canonical_property(prop: Any) -> Dict[str, Any]:
         "name": prop.name,
         "getter": prop.getter,
         "setter": prop.setter,
-        "type": prop.type_spelling,
+        "type": _stable_type(prop.type_spelling),
         "read_only": prop.setter is None,
     }
 
 
-def _canonical_enum_entry(enum) -> Dict[str, Any]:
-    values = sorted(
-        [{"name": v.binding_name, "value": v.value} for v in enum.values if v.emit],
-        key=lambda v: v["name"],
-    )
-    return {"name": enum.binding_name, "values": values}
+def _canonical_enum_values(enum: Any) -> List[Dict[str, Any]]:
+    """Return the emitted enumerators of *enum*.
+
+    ``explicit`` records whether the enumerator pins its own integer (``A = 4``)
+    or gets it from its position or from another enumerator.  It is always
+    written, so a value without it comes from a manifest that predates the flag.
+    """
+    return [{"name": v.binding_name, "value": v.value, "explicit": v.is_explicit} for v in enum.values if v.emit]
+
+
+def _canonical_enums(enums: List[Any]) -> List[Dict[str, Any]]:
+    """Return the canonical enum entries of one scope (the module or a class).
+
+    An anonymous enum has no name to be identified by, and its enumerators are
+    bound as plain values of the enclosing scope.  The enumerators of every
+    anonymous enum in the scope are therefore pooled into a single entry and
+    identified by their own names.
+    """
+    emitted = [e for e in enums if e.emit]
+    entries: List[Dict[str, Any]] = [
+        {"name": e.binding_name, "values": sorted(_canonical_enum_values(e), key=lambda v: v["name"])}
+        for e in emitted
+        if not e.is_anonymous
+    ]
+    anonymous = [value for e in emitted if e.is_anonymous for value in _canonical_enum_values(e)]
+    if anonymous:
+        entries.append({"name": "", "anonymous": True, "values": sorted(anonymous, key=lambda v: v["name"])})
+    return sorted(entries, key=lambda e: e["name"])
 
 
 def _iter_classes(classes: List[Any]) -> List[Any]:
@@ -295,28 +353,37 @@ def _canonical_field_transform(field: Any, class_name: str) -> Optional[Dict[str
     return {
         "class": class_name,
         "name": field.binding_name,
-        "type": field.type_override or field.type_spelling,
+        "type": _effective_field_type(field),
         **data,
     }
 
 
-def _canonical_enum_transform(enum: Any, parent: str = "") -> Optional[Dict[str, Any]]:
-    data = _metadata(
-        [
-            ("is_arithmetic", enum.is_arithmetic, False),
-            ("api_since", enum.api_since, None),
-            ("api_until", enum.api_until, None),
-        ]
-    )
-    if not data:
-        return None
-    result: Dict[str, Any] = {
-        "name": enum.binding_name,
-        **data,
-    }
-    if parent:
-        result["parent"] = parent
-    return result
+def _canonical_enum_transforms(enums: List[Any], parent: str = "") -> List[Dict[str, Any]]:
+    """Return the transform entries of the emitted enums of one scope.
+
+    An anonymous enum yields one entry per emitted enumerator, named after the
+    enumerator, for the same reason ``_canonical_enums`` pools them.
+    """
+    result: List[Dict[str, Any]] = []
+    for enum in enums:
+        if not enum.emit:
+            continue
+        data = _metadata(
+            [
+                ("is_arithmetic", enum.is_arithmetic, False),
+                ("api_since", enum.api_since, None),
+                ("api_until", enum.api_until, None),
+            ]
+        )
+        if not data:
+            continue
+        if parent:
+            data["parent"] = parent
+        if enum.is_anonymous:
+            result.extend({"name": v.binding_name, "anonymous": True, **data} for v in enum.values if v.emit)
+        else:
+            result.append({"name": enum.binding_name, **data})
+    return sorted(result, key=lambda e: (e["name"], bool(e.get("anonymous"))))
 
 
 def _canonical_class_transform(ir_class: Any) -> Optional[Dict[str, Any]]:
@@ -364,13 +431,9 @@ def _canonical_class_transform(ir_class: Any) -> Optional[Dict[str, Any]]:
     if fields:
         data["fields"] = sorted(fields, key=lambda f: (f["class"], f["name"]))
 
-    enums = [
-        transformed
-        for transformed in (_canonical_enum_transform(e, ir_class.binding_name) for e in ir_class.enums if e.emit)
-        if transformed is not None
-    ]
+    enums = _canonical_enum_transforms(ir_class.enums, ir_class.binding_name)
     if enums:
-        data["enums"] = sorted(enums, key=lambda e: (e.get("parent", ""), e["name"]))
+        data["enums"] = enums
 
     if not data:
         return None
@@ -418,13 +481,9 @@ def _canonical_transformations(module: TIRModule) -> Dict[str, Any]:
     if functions:
         transformations["functions"] = sorted(functions, key=lambda f: (f["name"], f["params"]))
 
-    enums = [
-        transformed
-        for transformed in (_canonical_enum_transform(e) for e in module.enums if e.emit)
-        if transformed is not None
-    ]
+    enums = _canonical_enum_transforms(module.enums)
     if enums:
-        transformations["enums"] = sorted(enums, key=lambda e: e["name"])
+        transformations["enums"] = enums
 
     return transformations
 
@@ -455,10 +514,7 @@ def compute_manifest(module: TIRModule) -> Dict[str, Any]:
         )
     functions.sort(key=lambda f: (f["name"], f["params"]))
 
-    enums = sorted(
-        [_canonical_enum_entry(e) for e in module.enums if e.emit],
-        key=lambda e: e["name"],
-    )
+    enums = _canonical_enums(module.enums)
 
     api: Dict[str, Any] = {
         "classes": classes,
@@ -550,6 +606,8 @@ def compare_manifests(old: Dict[str, Any], new: Dict[str, Any]) -> Compatibility
     """Compare two manifests and classify each change as breaking or additive."""
     report = CompatibilityReport()
     covered: _Coverage = {}
+    old = _strip_type_locations(old)
+    new = _strip_type_locations(new)
     _compare_classes(old.get("api", {}).get("classes", []), new.get("api", {}).get("classes", []), report, covered)
     _compare_functions(
         "", old.get("api", {}).get("functions", []), new.get("api", {}).get("functions", []), report, covered
@@ -937,14 +995,72 @@ def _compare_functions(
             report.additive_changes.append(f"Function '{p}{name}' was added")
 
 
+# Manifests written before anonymous enumerators were pooled hold one entry per
+# anonymous enum, named after the source line it was declared on.
+_LEGACY_ANONYMOUS_ENUM_RE = re.compile(r"^__anon_enum_\d+$")
+
+
+def _is_legacy_anonymous_enum(entry: Dict[str, Any]) -> bool:
+    return not entry.get("anonymous") and bool(_LEGACY_ANONYMOUS_ENUM_RE.match(entry["name"]))
+
+
+def _split_enums(enums: List[Dict]) -> Tuple[Dict[str, Dict], List[Dict]]:
+    """Split the enum entries of one scope into named enums and anonymous enumerators."""
+    named: Dict[str, Dict] = {}
+    anonymous: List[Dict] = []
+    for entry in enums:
+        if entry.get("anonymous") or _is_legacy_anonymous_enum(entry):
+            anonymous.extend(entry["values"])
+        else:
+            named[entry["name"]] = entry
+    return named, anonymous
+
+
+def _compare_enum_values(
+    stem: str,
+    old_values: List[Dict],
+    new_values: List[Dict],
+    report: CompatibilityReport,
+) -> None:
+    """Diff the enumerators of one enum; *stem* is the report label up to the enumerator name.
+
+    Scripts refer to an enumerator by name, so a changed integer only breaks
+    them when the old manifest recorded it as explicitly assigned: that integer
+    was chosen on purpose and may be stored or sent elsewhere.  An auto-numbered
+    enumerator moves whenever an entry is inserted before it, which is additive.
+    A manifest that predates the ``explicit`` flag defers to the new one.
+    """
+    old_by_name = {v["name"]: v for v in old_values}
+    new_by_name = {v["name"]: v for v in new_values}
+
+    for name, old_v in old_by_name.items():
+        label = f"{stem}{name}'"
+        if name not in new_by_name:
+            report.breaking_changes.append(f"{label} was removed")
+            continue
+        new_v = new_by_name[name]
+        if old_v["value"] == new_v["value"]:
+            continue
+        if old_v.get("explicit", new_v.get("explicit", True)):
+            report.breaking_changes.append(f"{label} integer changed: {old_v['value']} -> {new_v['value']}")
+        else:
+            report.additive_changes.append(
+                f"{label} was renumbered: {old_v['value']} -> {new_v['value']} (auto-numbered)"
+            )
+
+    for name in new_by_name:
+        if name not in old_by_name:
+            report.additive_changes.append(f"{stem}{name}' was added")
+
+
 def _compare_enums(
     parent: str,
     old_enums: List[Dict],
     new_enums: List[Dict],
     report: CompatibilityReport,
 ) -> None:
-    old_by_name = {e["name"]: e for e in old_enums}
-    new_by_name = {e["name"]: e for e in new_enums}
+    old_by_name, old_anonymous = _split_enums(old_enums)
+    new_by_name, new_anonymous = _split_enums(new_enums)
     prefix = f"{parent}." if parent else ""
 
     for name, old_e in old_by_name.items():
@@ -952,23 +1068,33 @@ def _compare_enums(
         if name not in new_by_name:
             report.breaking_changes.append(f"Enum '{label}' was removed")
             continue
-        new_e = new_by_name[name]
-        old_values = {v["name"]: v["value"] for v in old_e["values"]}
-        new_values = {v["name"]: v["value"] for v in new_e["values"]}
-        for vname, vval in old_values.items():
-            if vname not in new_values:
-                report.breaking_changes.append(f"Enum value '{label}.{vname}' was removed")
-            elif vval != new_values[vname]:
-                report.breaking_changes.append(
-                    f"Enum value '{label}.{vname}' integer changed: {vval} -> {new_values[vname]}"
-                )
-        for vname in new_values:
-            if vname not in old_values:
-                report.additive_changes.append(f"Enum value '{label}.{vname}' was added")
+        _compare_enum_values(f"Enum value '{label}.", old_e["values"], new_by_name[name]["values"], report)
 
     for name in new_by_name:
         if name not in old_by_name:
             report.additive_changes.append(f"Enum '{prefix}{name}' was added")
+
+    _compare_enum_values(f"Anonymous enum value '{prefix}", old_anonymous, new_anonymous, report)
+
+
+def _enum_transforms(old_list: List[Dict[str, Any]], new_list: List[Dict[str, Any]]) -> Tuple[List[Dict], List[Dict]]:
+    """Return the enum transform entries of one scope that can be compared.
+
+    A legacy entry names an anonymous enum after its source line and cannot be
+    matched to anything.  Where the old manifest has such entries, the new
+    per-enumerator ones are left out as well rather than reported as added.
+    """
+    legacy = any(_is_legacy_anonymous_enum(e) for e in old_list)
+    return (
+        [e for e in old_list if not _is_legacy_anonymous_enum(e)],
+        [e for e in new_list if not _is_legacy_anonymous_enum(e) and not (legacy and e.get("anonymous"))],
+    )
+
+
+def _enum_transform_label(entry: Dict[str, Any]) -> str:
+    kind = "anonymous enum value transform" if entry.get("anonymous") else "enum transform"
+    parent = f"{entry['parent']}." if "parent" in entry else ""
+    return f"{kind} '{parent}{entry['name']}'"
 
 
 def _compare_transformation_list(
@@ -1089,10 +1215,9 @@ def _compare_class_transforms(
             report=report,
         )
         _compare_member_transforms(
-            old_cls.get("enums", []),
-            new_cls.get("enums", []),
-            key_fn=lambda e: ("enum", e["parent"], e["name"]),
-            label_fn=lambda e: f"enum transform '{e['parent']}.{e['name']}'",
+            *_enum_transforms(old_cls.get("enums", []), new_cls.get("enums", [])),
+            key_fn=lambda e: ("enum", e["parent"], e["name"], bool(e.get("anonymous"))),
+            label_fn=_enum_transform_label,
             covered=covered,
             report=report,
         )
@@ -1133,9 +1258,8 @@ def _compare_transformations(
         report=report,
     )
     _compare_transformation_list(
-        old_transformations.get("enums", []),
-        new_transformations.get("enums", []),
-        key_fn=lambda e: e["name"],
-        label_fn=lambda e: f"enum transform '{e['name']}'",
+        *_enum_transforms(old_transformations.get("enums", []), new_transformations.get("enums", [])),
+        key_fn=lambda e: (e["name"], bool(e.get("anonymous"))),
+        label_fn=_enum_transform_label,
         report=report,
     )

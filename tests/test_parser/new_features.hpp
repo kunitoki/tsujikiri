@@ -145,4 +145,29 @@ struct PrintExtended : public PrintBase {
     using PrintBase::print;
 };
 
+// ── Enumerator values: explicit, auto-numbered and derived ────────────────
+constexpr int kIdBase = 100;
+#define MYLIB_FIRST_ID 40
+
+enum class Ids {
+    Plain,                        // auto-numbered
+    Pinned = 4,                   // explicit literal
+    Next,                         // auto-numbered after an explicit one
+    Shifted = 1 << 3,             // explicit constant expression
+    FromConstant = kIdBase + 1,   // explicit: names a constant, not an enumerator
+    FromMacro = MYLIB_FIRST_ID,   // explicit through a macro
+    Alias = Pinned,               // derived from another enumerator
+    BeforeNext = Next - 1,        // derived
+    Both = Pinned | Shifted,      // derived
+    Tagged [[deprecated]] = 7,    // explicit, carrying an attribute
+    TaggedPlain [[deprecated]],   // auto-numbered, carrying an attribute
+    FromOther = static_cast<int>(Status::Pending) + 1,  // derived from another enum
+};
+
+// ── Enumerator values inside a class ───────────────────────────────────────
+class Holder {
+public:
+    enum Mode { Fast, Slow = 5, Default = Fast };
+};
+
 } // namespace mylib

@@ -131,6 +131,13 @@ int main()
         assert(e.raw == nil, "array member is not bound")
     )LUA");
 
+    // Anonymous enumerators are values of their enclosing scope
+    rc |= run_script(L, R"LUA(
+        assert(geo.kMaxShapes == 16, "namespace-level anonymous enumerator")
+        assert(geo.kMinShapes == 1, "second namespace-level anonymous enumerator")
+        assert(geo.Extent.kAxes == 2, "class-level anonymous enumerator")
+    )LUA");
+
     lua_close(L);
     return rc;
 }

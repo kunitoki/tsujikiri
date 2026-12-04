@@ -36,6 +36,14 @@ void {% block prologue_name %}register_{% endblock %}{{ module_name }}(lua_State
 {%- endblock %}
 {%- for enum in enums %}
 {%- block enum scoped %}
+{%- if enum.is_anonymous %}
+{%- for value in enum.values %}
+{%- block anon_enum_value scoped %}
+{%- set symbol = (enum.parts[:-1] + [value.original_name]) | join("::") %}
+      .addProperty("{{ value.name }}", +[] { return static_cast<std::underlying_type_t<decltype({{ symbol }})>>({{ symbol }}); })
+{%- endblock %}
+{%- endfor %}
+{%- else %}
       .beginNamespace("{{ enum.name }}")
 {%- for value in enum.values %}
 {%- block enum_value scoped %}
@@ -43,6 +51,7 @@ void {% block prologue_name %}register_{% endblock %}{{ module_name }}(lua_State
 {%- endblock %}
 {%- endfor %}
       .endNamespace()
+{%- endif %}
 {%- endblock %}
 {%- endfor %}
 {%- for group in function_groups %}
@@ -212,6 +221,14 @@ void {% block prologue_name %}register_{% endblock %}{{ module_name }}(lua_State
 {%- block class_enums scoped %}
 {%- for enum in cls.enums %}
 {%- block class_enum scoped %}
+{%- if enum.is_anonymous %}
+{%- for value in enum.values %}
+{%- block class_anon_enum_value scoped %}
+{%- set symbol = (enum.parts[:-1] + [value.original_name]) | join("::") %}
+        .addStaticProperty("{{ value.name }}", +[] { return static_cast<std::underlying_type_t<decltype({{ symbol }})>>({{ symbol }}); })
+{%- endblock %}
+{%- endfor %}
+{%- else %}
         .beginNamespace("{{ enum.name }}")
 {%- for value in enum.values %}
 {%- block class_enum_value scoped %}
@@ -219,6 +236,7 @@ void {% block prologue_name %}register_{% endblock %}{{ module_name }}(lua_State
 {%- endblock %}
 {%- endfor %}
         .endNamespace()
+{%- endif %}
 {%- endblock %}
 {%- endfor %}
 {%- endblock %}

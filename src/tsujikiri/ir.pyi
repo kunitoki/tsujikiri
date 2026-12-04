@@ -73,6 +73,7 @@ class IREnumValue:
     value: int
     attributes: list[str] = field(default_factory=list)
     doc: str | None = ...
+    is_explicit: bool = ...
 
 @dataclass
 class IREnum:

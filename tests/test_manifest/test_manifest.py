@@ -596,12 +596,18 @@ class TestCompareManifoldBreaking:
         old_enum = TIREnum(
             name="Color",
             qualified_name="testmod::Color",
-            values=[TIREnumValue(name="Red", value=0), TIREnumValue(name="Green", value=1)],
+            values=[
+                TIREnumValue(name="Red", value=0, is_explicit=True),
+                TIREnumValue(name="Green", value=1, is_explicit=True),
+            ],
         )
         new_enum = TIREnum(
             name="Color",
             qualified_name="testmod::Color",
-            values=[TIREnumValue(name="Red", value=0), TIREnumValue(name="Green", value=99)],
+            values=[
+                TIREnumValue(name="Red", value=0, is_explicit=True),
+                TIREnumValue(name="Green", value=99, is_explicit=True),
+            ],
         )
         old = _make_module(enums=[old_enum])
         new = _make_module(enums=[new_enum])
@@ -1355,3 +1361,523 @@ class TestCompareModuleEnumTransforms:
     def test_changed_enum_transform_is_breaking(self) -> None:
         r = _compare_modules(self._module(True), self._module(False))
         assert r.breaking_changes == ["Binding enum transform 'Flags' was changed"]
+
+
+# ---------------------------------------------------------------------------
+# Enum values: auto-numbered vs explicitly assigned
+# ---------------------------------------------------------------------------
+
+
+def _valued_enum(name: str, *values: tuple[str, int, bool], parent: str = "") -> TIREnum:
+    """Build an enum from ``(name, value, is_explicit)`` triples."""
+    scope = f"testmod::{parent}::" if parent else "testmod::"
+    return TIREnum(
+        name=name,
+        qualified_name=f"{scope}{name}",
+        values=[TIREnumValue(name=n, value=v, is_explicit=e) for n, v, e in values],
+    )
+
+
+def _enum_manifest(*enums: dict) -> dict:
+    """A hand-written manifest holding only top-level enums."""
+    return {"module": "testmod", "version": "1.0.0", "api": {"classes": [], "functions": [], "enums": list(enums)}}
+
+
+class TestCompareEnumRenumbering:
+    def test_explicit_flag_is_written_for_every_value(self) -> None:
+        mod = _make_module(enums=[_valued_enum("Color", ("Red", 0, False), ("Green", 7, True))])
+        assert compute_manifest(mod)["api"]["enums"][0]["values"] == [
+            {"name": "Green", "value": 7, "explicit": True},
+            {"name": "Red", "value": 0, "explicit": False},
+        ]
+
+    def test_entry_inserted_mid_enum_is_additive(self) -> None:
+        old = _make_module(enums=[_enum("Color", ["Red", "Green"])])
+        new = _make_module(enums=[_enum("Color", ["Red", "Blue", "Green"])])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == []
+        assert r.additive_changes == [
+            "Enum value 'Color.Green' was renumbered: 1 -> 2 (auto-numbered)",
+            "Enum value 'Color.Blue' was added",
+        ]
+
+    def test_entry_inserted_before_sentinel_is_additive(self) -> None:
+        old = _make_module(enums=[_enum("Color", ["Red", "Green", "Count"])])
+        new = _make_module(enums=[_enum("Color", ["Red", "Green", "Blue", "Count"])])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == []
+        assert r.additive_changes == [
+            "Enum value 'Color.Count' was renumbered: 2 -> 3 (auto-numbered)",
+            "Enum value 'Color.Blue' was added",
+        ]
+
+    def test_explicit_value_changed_is_breaking(self) -> None:
+        old = _make_module(enums=[_valued_enum("Id", ("First", 10, True))])
+        new = _make_module(enums=[_valued_enum("Id", ("First", 11, True))])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == ["Enum value 'Id.First' integer changed: 10 -> 11"]
+        assert r.additive_changes == []
+
+    def test_each_value_is_classified_on_its_own(self) -> None:
+        old = _make_module(enums=[_valued_enum("Id", ("First", 10, True), ("Second", 11, False))])
+        new = _make_module(enums=[_valued_enum("Id", ("First", 20, True), ("Second", 21, False))])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == ["Enum value 'Id.First' integer changed: 10 -> 20"]
+        assert r.additive_changes == ["Enum value 'Id.Second' was renumbered: 11 -> 21 (auto-numbered)"]
+
+    def test_pinning_an_auto_numbered_value_to_a_new_integer_is_additive(self) -> None:
+        old = _make_module(enums=[_valued_enum("Id", ("First", 1, False))])
+        new = _make_module(enums=[_valued_enum("Id", ("First", 5, True))])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == []
+        assert r.additive_changes == ["Enum value 'Id.First' was renumbered: 1 -> 5 (auto-numbered)"]
+
+    def test_unpinning_a_value_that_then_moves_is_breaking(self) -> None:
+        old = _make_module(enums=[_valued_enum("Id", ("First", 5, True))])
+        new = _make_module(enums=[_valued_enum("Id", ("First", 6, False))])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == ["Enum value 'Id.First' integer changed: 5 -> 6"]
+
+    def test_flag_change_without_integer_change_reports_nothing(self) -> None:
+        old = _make_module(enums=[_valued_enum("Id", ("First", 5, True), ("Second", 6, False))])
+        new = _make_module(enums=[_valued_enum("Id", ("First", 5, False), ("Second", 6, True))])
+        assert not _compare_modules(old, new).has_changes
+
+    def test_class_nested_enum_is_labelled_with_its_class(self) -> None:
+        old = _make_module(classes=[_cls("Widget", enums=[_enum("Mode", ["Fast", "Slow"])])])
+        new = _make_module(classes=[_cls("Widget", enums=[_enum("Mode", ["Fast", "Medium", "Slow"])])])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == []
+        assert r.additive_changes == [
+            "Enum value 'Widget.Mode.Slow' was renumbered: 1 -> 2 (auto-numbered)",
+            "Enum value 'Widget.Mode.Medium' was added",
+        ]
+
+    def test_manifest_without_flag_defers_to_new_auto_numbered_value(self) -> None:
+        old = _enum_manifest({"name": "Color", "values": [{"name": "Green", "value": 1}]})
+        new = compute_manifest(_make_module(enums=[_valued_enum("Color", ("Green", 2, False))]))
+        r = compare_manifests(old, new)
+        assert r.breaking_changes == []
+        assert r.additive_changes == ["Enum value 'Color.Green' was renumbered: 1 -> 2 (auto-numbered)"]
+
+    def test_manifest_without_flag_defers_to_new_explicit_value(self) -> None:
+        old = _enum_manifest({"name": "Color", "values": [{"name": "Green", "value": 1}]})
+        new = compute_manifest(_make_module(enums=[_valued_enum("Color", ("Green", 2, True))]))
+        r = compare_manifests(old, new)
+        assert r.breaking_changes == ["Enum value 'Color.Green' integer changed: 1 -> 2"]
+
+    def test_flag_missing_on_both_sides_is_breaking(self) -> None:
+        old = _enum_manifest({"name": "Color", "values": [{"name": "Green", "value": 1}]})
+        new = _enum_manifest({"name": "Color", "values": [{"name": "Green", "value": 2}]})
+        r = compare_manifests(old, new)
+        assert r.breaking_changes == ["Enum value 'Color.Green' integer changed: 1 -> 2"]
+
+    def test_manifest_without_flag_and_unchanged_values_reports_nothing(self) -> None:
+        old = _enum_manifest({"name": "Color", "values": [{"name": "Green", "value": 1}]})
+        new = compute_manifest(_make_module(enums=[_valued_enum("Color", ("Green", 1, False))]))
+        assert not compare_manifests(old, new).has_changes
+
+
+# ---------------------------------------------------------------------------
+# Anonymous enums: identified by scope and enumerator name, not by source line
+# ---------------------------------------------------------------------------
+
+
+def _anon_enum(line: int, *values: tuple[str, int, bool], parent: str = "", emit: bool = True) -> TIREnum:
+    enum = _valued_enum(f"__anon_enum_{line}", *values, parent=parent)
+    enum.is_anonymous = True
+    enum.emit = emit
+    return enum
+
+
+class TestAnonymousEnumManifest:
+    def test_enumerators_of_a_scope_are_pooled_into_one_entry(self) -> None:
+        mod = _make_module(
+            enums=[
+                _anon_enum(9, ("kMax", 16, True), ("kMin", 1, True)),
+                _enum("Color", ["Red"]),
+                _anon_enum(12, ("kCount", 0, False)),
+            ]
+        )
+        assert compute_manifest(mod)["api"]["enums"] == [
+            {
+                "name": "",
+                "anonymous": True,
+                "values": [
+                    {"name": "kCount", "value": 0, "explicit": False},
+                    {"name": "kMax", "value": 16, "explicit": True},
+                    {"name": "kMin", "value": 1, "explicit": True},
+                ],
+            },
+            {"name": "Color", "values": [{"name": "Red", "value": 0, "explicit": False}]},
+        ]
+
+    def test_class_scope_has_its_own_pool(self) -> None:
+        cls = _cls("Widget", enums=[_anon_enum(4, ("kLimit", 4, True), parent="Widget")])
+        manifest = compute_manifest(_make_module(classes=[cls], enums=[_anon_enum(9, ("kMax", 16, True))]))
+        assert [v["name"] for v in manifest["api"]["enums"][0]["values"]] == ["kMax"]
+        assert manifest["api"]["classes"][0]["enums"] == [
+            {"name": "", "anonymous": True, "values": [{"name": "kLimit", "value": 4, "explicit": True}]}
+        ]
+
+    def test_suppressed_enumerators_leave_no_entry(self) -> None:
+        hidden_value = _anon_enum(9, ("kMax", 16, True))
+        hidden_value.values[0].emit = False
+        mod = _make_module(enums=[hidden_value, _anon_enum(12, ("kMin", 1, True), emit=False), _anon_enum(15)])
+        assert compute_manifest(mod)["api"]["enums"] == []
+
+    def test_renames_are_applied_to_the_enumerator_not_the_enum(self) -> None:
+        enum = _anon_enum(9, ("kMax", 16, True))
+        enum.rename = "Limits"
+        enum.values[0].rename = "max_items"
+        entry = compute_manifest(_make_module(enums=[enum]))["api"]["enums"][0]
+        assert entry["anonymous"] is True
+        assert entry["name"] == ""
+        assert [v["name"] for v in entry["values"]] == ["max_items"]
+
+    def test_moving_to_another_line_reports_nothing(self) -> None:
+        old = _make_module(enums=[_anon_enum(9, ("kMax", 16, True))])
+        new = _make_module(enums=[_anon_enum(10, ("kMax", 16, True))])
+        assert not _compare_modules(old, new).has_changes
+
+    def test_moving_between_anonymous_enums_of_a_scope_reports_nothing(self) -> None:
+        old = _make_module(enums=[_anon_enum(9, ("kMax", 16, True), ("kMin", 1, True))])
+        new = _make_module(enums=[_anon_enum(9, ("kMax", 16, True)), _anon_enum(11, ("kMin", 1, True))])
+        assert not _compare_modules(old, new).has_changes
+
+    def test_enumerator_changes_are_reported_by_name(self) -> None:
+        old = _make_module(enums=[_anon_enum(9, ("kMax", 16, True), ("kOld", 1, True), ("kAuto", 2, False))])
+        new = _make_module(enums=[_anon_enum(10, ("kMax", 32, True), ("kNew", 1, True), ("kAuto", 3, False))])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == [
+            "Anonymous enum value 'kMax' integer changed: 16 -> 32",
+            "Anonymous enum value 'kOld' was removed",
+        ]
+        assert r.additive_changes == [
+            "Anonymous enum value 'kAuto' was renumbered: 2 -> 3 (auto-numbered)",
+            "Anonymous enum value 'kNew' was added",
+        ]
+
+    def test_class_scope_enumerators_are_labelled_with_their_class(self) -> None:
+        def module(line: int, value: int) -> TIRModule:
+            inner = TIRClass(
+                name="Inner",
+                qualified_name="testmod::Outer::Inner",
+                namespace="testmod",
+                enums=[_anon_enum(line, ("kDepth", value, True), parent="Outer::Inner")],
+            )
+            outer = _cls("Outer", enums=[_anon_enum(line + 1, ("kLimit", value, True), parent="Outer")])
+            outer.inner_classes.append(inner)
+            return _make_module(classes=[outer])
+
+        assert not _compare_modules(module(4, 1), module(8, 1)).has_changes
+        r = _compare_modules(module(4, 1), module(8, 2))
+        assert r.breaking_changes == [
+            "Anonymous enum value 'Outer.kLimit' integer changed: 1 -> 2",
+            "Anonymous enum value 'Outer.Inner.kDepth' integer changed: 1 -> 2",
+        ]
+
+    def test_all_anonymous_enumerators_removed_is_breaking(self) -> None:
+        old = _make_module(enums=[_anon_enum(9, ("kMax", 16, True))])
+        r = _compare_modules(old, _make_module())
+        assert r.breaking_changes == ["Anonymous enum value 'kMax' was removed"]
+
+    def test_first_anonymous_enumerator_is_additive(self) -> None:
+        new = _make_module(enums=[_anon_enum(9, ("kMax", 16, True))])
+        r = _compare_modules(_make_module(), new)
+        assert r.is_compatible
+        assert r.additive_changes == ["Anonymous enum value 'kMax' was added"]
+
+
+class TestAnonymousEnumLegacyManifest:
+    """Older manifests hold one entry per anonymous enum, named after its source line."""
+
+    def _legacy(self, *enums: tuple[int, dict[str, int]]) -> dict:
+        return _enum_manifest(
+            *(
+                {"name": f"__anon_enum_{line}", "values": [{"name": n, "value": v} for n, v in values.items()]}
+                for line, values in enums
+            )
+        )
+
+    def test_legacy_manifest_against_pooled_one_reports_nothing(self) -> None:
+        old = self._legacy((9, {"kMax": 16, "kMin": 1}), (14, {"kCount": 0}))
+        new = compute_manifest(
+            _make_module(
+                enums=[_anon_enum(10, ("kMax", 16, True), ("kMin", 1, True)), _anon_enum(15, ("kCount", 0, False))]
+            )
+        )
+        assert not compare_manifests(old, new).has_changes
+
+    def test_legacy_manifests_on_both_sides_report_nothing_for_a_line_shift(self) -> None:
+        old = self._legacy((9, {"kMax": 16}))
+        new = self._legacy((10, {"kMax": 16}))
+        assert not compare_manifests(old, new).has_changes
+
+    def test_legacy_enums_sharing_a_line_number_are_both_compared(self) -> None:
+        """Two sources can each hold an anonymous enum on the same line."""
+        old = self._legacy((9, {"kMax": 16}), (9, {"kMin": 1}))
+        both = _make_module(enums=[_anon_enum(9, ("kMax", 16, True)), _anon_enum(9, ("kMin", 1, True))])
+        assert not compare_manifests(old, compute_manifest(both)).has_changes
+
+        only_one = _make_module(enums=[_anon_enum(9, ("kMin", 1, True))])
+        r = compare_manifests(old, compute_manifest(only_one))
+        assert r.breaking_changes == ["Anonymous enum value 'kMax' was removed"]
+
+    def test_named_enum_is_not_mistaken_for_a_legacy_anonymous_one(self) -> None:
+        old = _enum_manifest({"name": "__anon_enum_like", "values": [{"name": "A", "value": 0}]})
+        r = compare_manifests(old, _enum_manifest())
+        assert r.breaking_changes == ["Enum '__anon_enum_like' was removed"]
+
+
+class TestAnonymousEnumTransforms:
+    def _arithmetic(self, enum: TIREnum, since: str = "1.0") -> TIREnum:
+        enum.is_arithmetic = True
+        enum.api_since = since
+        return enum
+
+    def test_transform_is_recorded_per_emitted_enumerator(self) -> None:
+        top = self._arithmetic(_anon_enum(9, ("kMax", 16, True), ("kHidden", 1, True)))
+        top.values[1].emit = False
+        nested = self._arithmetic(_anon_enum(4, ("kLimit", 4, True), parent="Widget"))
+        suppressed = self._arithmetic(_anon_enum(12, ("kGone", 0, True), emit=False))
+        plain = _anon_enum(20, ("kPlain", 0, True))
+        mod = _make_module(classes=[_cls("Widget", enums=[nested])], enums=[top, suppressed, plain])
+        transformations = compute_manifest(mod)["transformations"]
+
+        assert transformations["enums"] == [
+            {"name": "kMax", "anonymous": True, "is_arithmetic": True, "api_since": "1.0"}
+        ]
+        assert transformations["classes"][0]["enums"] == [
+            {"name": "kLimit", "anonymous": True, "is_arithmetic": True, "api_since": "1.0", "parent": "Widget"}
+        ]
+
+    def test_enum_and_anonymous_enumerator_with_one_name_keep_separate_entries(self) -> None:
+        named = self._arithmetic(_enum("Mode", ["Fast"]))
+        anonymous = self._arithmetic(_anon_enum(9, ("Mode", 3, True)), since="2.0")
+        entries = compute_manifest(_make_module(enums=[anonymous, named]))["transformations"]["enums"]
+        assert [(e["name"], e.get("anonymous", False), e["api_since"]) for e in entries] == [
+            ("Mode", False, "1.0"),
+            ("Mode", True, "2.0"),
+        ]
+        changed = self._arithmetic(_anon_enum(9, ("Mode", 3, True)), since="3.0")
+        r = _compare_modules(_make_module(enums=[anonymous, named]), _make_module(enums=[changed, named]))
+        assert r.breaking_changes == ["Binding anonymous enum value transform 'Mode' was changed"]
+
+    def test_moving_to_another_line_reports_nothing(self) -> None:
+        def module(line: int) -> TIRModule:
+            nested = self._arithmetic(_anon_enum(line, ("kLimit", 4, True), parent="Widget"))
+            top = self._arithmetic(_anon_enum(line + 5, ("kMax", 16, True)))
+            return _make_module(classes=[_cls("Widget", enums=[nested])], enums=[top])
+
+        assert not _compare_modules(module(4), module(5)).has_changes
+
+    def test_module_scope_transform_changes_are_reported_by_enumerator(self) -> None:
+        old = _make_module(enums=[self._arithmetic(_anon_enum(9, ("kMax", 16, True), ("kMin", 1, True)))])
+        changed = self._arithmetic(_anon_enum(10, ("kMax", 16, True)), since="2.0")
+        plain = _anon_enum(12, ("kMin", 1, True))
+        added = self._arithmetic(_anon_enum(14, ("kNew", 2, True)))
+        r = _compare_modules(old, _make_module(enums=[changed, plain, added]))
+        assert r.breaking_changes == [
+            "Binding anonymous enum value transform 'kMax' was changed",
+            "Binding anonymous enum value transform 'kMin' was removed",
+        ]
+        assert r.additive_changes == [
+            "Anonymous enum value 'kNew' was added",
+            "Binding anonymous enum value transform 'kNew' was added",
+        ]
+
+    def test_class_scope_transform_changes_are_reported_by_enumerator(self) -> None:
+        def module(since: str) -> TIRModule:
+            nested = self._arithmetic(_anon_enum(4, ("kLimit", 4, True), parent="Widget"), since=since)
+            return _make_module(classes=[_cls("Widget", enums=[nested])])
+
+        r = _compare_modules(module("1.0"), module("2.0"))
+        assert r.breaking_changes == ["Binding anonymous enum value transform 'Widget.kLimit' was changed"]
+
+    def _legacy_manifest(self) -> dict:
+        """What a manifest written before pooling holds for an arithmetic anonymous enum per scope."""
+        return {
+            "module": "testmod",
+            "version": "1.0.0",
+            "api": {
+                "classes": [
+                    {
+                        "name": "Widget",
+                        "constructors": [],
+                        "methods": [],
+                        "fields": [],
+                        "properties": [],
+                        "enums": [{"name": "__anon_enum_4", "values": [{"name": "kLimit", "value": 4}]}],
+                    }
+                ],
+                "functions": [],
+                "enums": [{"name": "__anon_enum_9", "values": [{"name": "kMax", "value": 16}]}],
+            },
+            "transformations": {
+                "classes": [
+                    {
+                        "name": "Widget",
+                        "qualified_name": "testmod::Widget",
+                        "enums": [{"name": "__anon_enum_4", "is_arithmetic": True, "parent": "Widget"}],
+                    }
+                ],
+                "enums": [{"name": "__anon_enum_9", "is_arithmetic": True}],
+            },
+        }
+
+    def _current_module(self, arithmetic: bool = True) -> TIRModule:
+        nested = _anon_enum(5, ("kLimit", 4, True), parent="Widget")
+        top = _anon_enum(10, ("kMax", 16, True))
+        nested.is_arithmetic = top.is_arithmetic = arithmetic
+        return _make_module(classes=[_cls("Widget", enums=[nested])], enums=[top])
+
+    def test_legacy_transform_entries_against_per_enumerator_ones_report_nothing(self) -> None:
+        r = compare_manifests(self._legacy_manifest(), compute_manifest(self._current_module()))
+        assert not r.has_changes
+
+    def test_legacy_transform_entries_are_not_reported_as_removed(self) -> None:
+        r = compare_manifests(self._legacy_manifest(), compute_manifest(self._current_module(arithmetic=False)))
+        assert not r.has_changes
+
+    def test_legacy_transform_entries_do_not_hide_named_enum_transforms(self) -> None:
+        old = self._legacy_manifest()
+        old["transformations"]["enums"].append({"name": "Flags", "is_arithmetic": True})
+        old["api"]["enums"].append({"name": "Flags", "values": []})
+        new_mod = self._current_module()
+        new_mod.enums.append(_enum("Flags"))
+        r = compare_manifests(old, compute_manifest(new_mod))
+        assert r.breaking_changes == ["Binding enum transform 'Flags' was removed"]
+
+
+# ---------------------------------------------------------------------------
+# Type spellings of unnamed types carry no source location
+# ---------------------------------------------------------------------------
+
+
+class TestUnnamedTypeSpellings:
+    @pytest.mark.parametrize(
+        "spelling, expected",
+        [
+            ("struct (unnamed at /src/api.hpp:12:5)", "struct (unnamed)"),
+            ("union (unnamed at /src/api.hpp:12:5)", "union (unnamed)"),
+            ("enum (unnamed at /src/api.hpp:12:5)", "enum (unnamed)"),
+            ("(unnamed struct at /src/api.hpp:12:5)", "(unnamed struct)"),
+            ("(unnamed enum at /src/api.hpp:12:5)", "(unnamed enum)"),
+            ("(anonymous union at /src/api.hpp:12:5)", "(anonymous union)"),
+            ("(anonymous class at /src/api.hpp:12:5)", "(anonymous class)"),
+            ("(lambda at /src/api.hpp:3:9)", "(lambda)"),
+            ("const struct (unnamed at C:\\src\\api.hpp:12:5) &", "const struct (unnamed) &"),
+            ("struct (unnamed at /src (copy)/api.hpp:12:5) *", "struct (unnamed) *"),
+            (
+                "std::pair<(lambda at a.hpp:1:2), struct (unnamed at b.hpp:30:4)>",
+                "std::pair<(lambda), struct (unnamed)>",
+            ),
+            ("(anonymous namespace)::Detail", "(anonymous namespace)::Detail"),
+            ("void (*)(int at, int)", "void (*)(int at, int)"),
+            ("int", "int"),
+        ],
+    )
+    def test_location_is_dropped_from_field_type(self, spelling: str, expected: str) -> None:
+        mod = _make_module(classes=[_cls("Widget", fields=[_field("pos", spelling)])])
+        assert compute_manifest(mod)["api"]["classes"][0]["fields"][0]["type"] == expected
+
+    def _located_module(self, line: int, root: str = "/src") -> TIRModule:
+        unnamed = f"struct (unnamed at {root}/api.hpp:{line}:5)"
+        cls = _cls(
+            "Widget",
+            methods=[_gated(_method("get", [f"{unnamed} &"], f"{unnamed} *"))],
+            constructors=[_ctor([unnamed])],
+            fields=[TIRField(name="pos", type_spelling=unnamed, read_only=True)],
+        )
+        cls.properties.append(IRProperty(name="origin", getter="getOrigin", setter=None, type_spelling=unnamed))
+        overridden = _method("set", ["int"], "int")
+        overridden.parameters[0].type_override = unnamed
+        overridden.return_type_override = unnamed
+        cls.methods.append(overridden)
+        retyped = TIRField(name="size", type_spelling="int", type_override=unnamed)
+        cls.fields.append(retyped)
+        return _make_module(classes=[cls], functions=[_gated(_fn("make", [unnamed], unnamed))])
+
+    def test_location_is_dropped_everywhere_a_type_is_written(self) -> None:
+        manifest = compute_manifest(self._located_module(12))
+        assert "api.hpp" not in json.dumps(manifest)
+        widget = manifest["api"]["classes"][0]
+        assert widget["constructors"][0]["params"] == ["struct (unnamed)"]
+        assert widget["properties"][0]["type"] == "struct (unnamed)"
+        get = next(m for m in widget["methods"] if m["name"] == "get")
+        assert (get["params"], get["return_type"]) == (["struct (unnamed) &"], "struct (unnamed) *")
+        assert manifest["api"]["functions"][0]["return_type"] == "struct (unnamed)"
+        transforms = manifest["transformations"]
+        assert transforms["classes"][0]["methods"][0]["params"] == ["struct (unnamed) &"]
+        assert transforms["classes"][0]["fields"][0]["type"] == "struct (unnamed)"
+        assert transforms["functions"][0]["params"] == ["struct (unnamed)"]
+
+    def test_line_shift_and_checkout_path_report_nothing(self) -> None:
+        old = compute_manifest(self._located_module(12, "/home/a/checkout"))
+        new = compute_manifest(self._located_module(13, "/home/b/other"))
+        assert old == new
+
+    def _legacy_manifest(self, line: int) -> dict:
+        """A manifest as written before locations were dropped, with bare-list constructors."""
+        unnamed = f"struct (unnamed at /old/api.hpp:{line}:5)"
+        method = {"name": "get", "params": [f"{unnamed} &"], "return_type": f"{unnamed} *", "is_static": False}
+        return {
+            "module": "testmod",
+            "version": "1.0.0",
+            "api": {
+                "classes": [
+                    {
+                        "name": "Widget",
+                        "constructors": [[unnamed], {"params": ["int", unnamed], "min_arity": 2}],
+                        "methods": [{**method, "min_arity": 1}],
+                        "fields": [{"name": "pos", "type": unnamed, "is_const": False, "read_only": False}],
+                        "properties": [
+                            {
+                                "name": "origin",
+                                "getter": "getOrigin",
+                                "setter": None,
+                                "type": unnamed,
+                                "read_only": True,
+                            }
+                        ],
+                        "enums": [],
+                    }
+                ],
+                "functions": [{"name": "make", "params": [unnamed], "min_arity": 1, "return_type": unnamed}],
+                "enums": [],
+            },
+            "transformations": {
+                "code_injections": [{"position": "beginning", "code": "// struct (unnamed at /old/api.hpp:1:1)"}],
+                "classes": [
+                    {
+                        "name": "Widget",
+                        "qualified_name": "testmod::Widget",
+                        "methods": [{"class": "Widget", **method, "api_since": "1.0"}],
+                    }
+                ],
+                "functions": [{"name": "make", "params": [unnamed], "return_type": unnamed, "api_since": "1.0"}],
+            },
+        }
+
+    def test_located_spellings_in_older_manifests_are_compared_without_location(self) -> None:
+        r = compare_manifests(self._legacy_manifest(12), self._legacy_manifest(40))
+        assert not r.has_changes
+
+    def test_comparison_leaves_the_manifests_untouched(self) -> None:
+        old, new = self._legacy_manifest(12), self._legacy_manifest(40)
+        compare_manifests(old, new)
+        assert old == self._legacy_manifest(12)
+        assert new == self._legacy_manifest(40)
+
+    def test_code_injection_text_is_not_rewritten(self) -> None:
+        old, new = self._legacy_manifest(12), self._legacy_manifest(12)
+        new["transformations"]["code_injections"][0]["code"] = "// struct (unnamed at /old/api.hpp:2:1)"
+        r = compare_manifests(old, new)
+        assert r.breaking_changes == ["Module code injections changed"]
+
+    def test_real_type_change_is_still_breaking(self) -> None:
+        old = _make_module(classes=[_cls("Widget", fields=[_field("pos", "struct (unnamed at /src/api.hpp:12:5)")])])
+        new = _make_module(classes=[_cls("Widget", fields=[_field("pos", "union (unnamed at /src/api.hpp:12:5)")])])
+        r = _compare_modules(old, new)
+        assert r.breaking_changes == ["Field 'Widget.pos' type changed: struct (unnamed) -> union (unnamed)"]

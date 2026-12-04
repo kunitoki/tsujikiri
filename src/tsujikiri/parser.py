@@ -772,6 +772,26 @@ def _is_inherited_enumerator_comment(cursor, previous) -> bool:
     return "//" not in gap and "/*" not in gap
 
 
+def _is_explicit_enumerator(cursor) -> bool:
+    """Return True if the enumerator pins its own integer value.
+
+    ``A = 4`` and ``Flag = 1 << 3`` are explicit.  An enumerator without an
+    initializer is not, and neither is one whose initializer names another
+    enumerator (``Last = Count - 1``, ``All = A | B``): its value is derived and
+    only moves because the enumerator it refers to moved.
+    """
+    initializers = [child for child in cursor.get_children() if child.kind.is_expression()]
+    if not initializers:
+        return False
+    for initializer in initializers:
+        for node in initializer.walk_preorder():
+            if node.kind == CursorKind.DECL_REF_EXPR:
+                referenced = node.referenced
+                if referenced is not None and referenced.kind == CursorKind.ENUM_CONSTANT_DECL:
+                    return False
+    return True
+
+
 def _parse_enum(cursor, namespace: str) -> IREnum:
     is_anonymous = _is_anonymous_enum(cursor)
     name = cursor.spelling if not is_anonymous else f"__anon_enum_{cursor.location.line}"
@@ -792,6 +812,7 @@ def _parse_enum(cursor, namespace: str) -> IREnum:
                     value=child.enum_value,
                     attributes=_get_attributes(child),
                     doc=value_doc,
+                    is_explicit=_is_explicit_enumerator(child),
                 )
             )
     deprecated = _is_deprecated(cursor)
@@ -1172,7 +1193,7 @@ def parse_translation_unit_ir(
         args = ["-x", "c++"] + args
 
     # Ensure sysroot and C++ stdlib headers on darwin.
-    clang_native = Path(clang.__file__).parent / "native"
+    clang_native = Path(clang.__file__).resolve().parent / "native"
     bundled_libcxx = clang_native / "libcxx"
     bundled_resource = clang_native / "resource" / "include"
     if bundled_libcxx.is_dir() and bundled_resource.is_dir():
