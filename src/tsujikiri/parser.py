@@ -1193,7 +1193,7 @@ def parse_translation_unit_ir(
         args = ["-x", "c++"] + args
 
     # Ensure sysroot and C++ stdlib headers on darwin.
-    clang_native = Path(clang.__file__).parent / "native"
+    clang_native = Path(clang.__file__).resolve().parent / "native"
     bundled_libcxx = clang_native / "libcxx"
     bundled_resource = clang_native / "resource" / "include"
     if bundled_libcxx.is_dir() and bundled_resource.is_dir():

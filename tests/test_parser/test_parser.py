@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import clang
 from clang import cindex as ci
 from clang.cindex import AccessSpecifier, CursorKind
 
@@ -759,6 +760,31 @@ class TestBundledLibcxx:
         with patch.object(Path, "is_dir", return_value=True):
             module = parse_translation_unit(src, ["ns"], "libcxx_preset")
         assert module is not None
+
+    def test_symlinked_clang_package_resolves_to_real_bundled_dirs(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A symlinked clang package file (Bazel runfiles) must yield the canonical bundled include dirs."""
+        real_native = Path(clang.__file__).resolve().parent / "native"
+        if not (real_native / "libcxx").is_dir():
+            pytest.skip("libclang wheel does not bundle libcxx")
+        runfiles_pkg = tmp_path / "runfiles" / "clang"
+        runfiles_pkg.mkdir(parents=True)
+        link = runfiles_pkg / "__init__.py"
+        try:
+            link.symlink_to(Path(clang.__file__).resolve())
+        except OSError:
+            pytest.skip("symlinks are not available")
+        hpp = tmp_path / "symlinked.hpp"
+        hpp.write_text("#include <cstdint>\nnamespace ns { std::int64_t foo(); }\n", encoding="utf-8")
+        src = SourceConfig(path=str(hpp), parse_args=["-std=c++17"])
+        with patch.object(clang, "__file__", str(link)):
+            module = parse_translation_unit(src, ["ns"], "symlinked", verbose=True)
+        args_line = next(line for line in capsys.readouterr().err.splitlines() if line.startswith("[parse]"))
+        assert f"-isystem{real_native / 'libcxx'}" in args_line
+        assert f"-isystem{real_native / 'resource' / 'include'}" in args_line
+        assert "runfiles" not in args_line.split("args=", 1)[1]
+        assert module.functions[0].return_type == "std::int64_t"
 
 
 # ---------------------------------------------------------------------------
